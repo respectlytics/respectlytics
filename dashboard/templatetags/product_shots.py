@@ -43,7 +43,7 @@ SHOTS = {
     ),
     "segments": (
         ("segments-phone-360", "segments-phone", 360, 720, 360, 289),
-        ("segments-730", "segments", 730, 1460, 730, 248),
+        ("segments-730", "segments", 730, 1460, 730, 255),
         "The Segments tab: the overall conversion rate, the platform that converts best, and each "
         "platform's rate as a bar",
     ),

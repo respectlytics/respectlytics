@@ -10,6 +10,43 @@ picture.contents > source {
 }
 
 @layer components {
+    /* ==========================================================================
+       A segmented control: the range, Day/Week/Month. Where you are is a quiet slate pill in the
+       heading colour, as in the sidebar, since the accent means "you can act on this".
+       ========================================================================== */
+
+    .seg {
+        display: inline-flex;
+        flex: none;
+        gap: 2px;
+        padding: 3px;
+        border-radius: 0.625rem;
+        background: #0f172a;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+    }
+    .seg > button {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 0.375rem;
+        min-height: 2rem;
+        min-width: 2.25rem;
+        padding: 0 0.625rem;
+        border-radius: 0.4375rem;
+        font-size: 0.875rem;
+        font-weight: 500;
+        color: #cbd5e1;  /* slate-300 */
+        white-space: nowrap;
+        transition: background-color 0.15s, color 0.15s;
+    }
+    .seg > button:hover { color: #f8fafc; background: rgba(255, 255, 255, 0.05); }
+    .seg > button[aria-pressed="true"] {
+        color: #f8fafc;
+        font-weight: 600;
+        background: rgba(148, 163, 184, 0.2);
+    }
+    .seg > button:focus-visible { outline: 2px solid #818cf8; outline-offset: 1px; }
+
     /* The sign-in pages' main button (users/templates/users/auth/): the accent, solid. Until
        2026-10-25 a purple gradient with a glow, which the loheden-design skill rules out. */
     .btn-gradient {

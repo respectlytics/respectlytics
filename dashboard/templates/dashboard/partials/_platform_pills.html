@@ -1,0 +1,10 @@
+{# The platform control (stats/platforms.js): every figure for all platforms, one, or each side by side. Shown when the app's events carry more than one platform. #}
+{% if platforms|length > 1 %}
+<div class="seg" id="platformPills" role="group" aria-label="Platform" data-platform-pills>
+    <button type="button" data-platform="all" aria-pressed="true">All platforms</button>
+    {% for name in platforms %}<button type="button" data-platform="{{ name }}" aria-pressed="false">{{ name }}</button>{% endfor %}
+    <button type="button" data-platform="compare" aria-pressed="false" title="Each platform side by side">Compare</button>
+</div>
+{% endif %}
+{{ platforms|default_if_none:""|json_script:"platformList" }}
+{{ platform_colors|default_if_none:""|json_script:"platformColors" }}

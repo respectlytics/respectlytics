@@ -35,7 +35,7 @@ from rest_framework.views import APIView
 
 from . import event_groups
 from .authentication import APP_OWNER, AppKeyAuthentication
-from .base_events import base_events, session_count, slices_in
+from .base_events import base_events, session_count
 from .client_ip import get_client_ip
 from .date_utils import (
     freshness_mark,
@@ -45,9 +45,10 @@ from .date_utils import (
 from .event_groups import known_names, with_groups
 from .filter_values import countries_and_platforms
 from .geolocation import get_location_from_ip
-from .intake import country_code, platform_name
+from .intake import country_code
 from .models import App, DeletionLog, Event
 from .permissions import HasValidAppKey, IsAppOwner
+from .platforms import platform_scope
 from .security_logger import SecurityEvent, log_security_event
 from .serializers import AppSerializer, EventCreateSerializer
 from .summary import summary_figures
@@ -474,12 +475,14 @@ class EventSummaryView(APIView):
         from django.conf import settings
         from django.core.cache import cache
 
+        scope = platform_scope(request)
         cache_key = get_cache_key_with_timezone(
             "summary",
             app.id,
             from_date,
             to_date,
             tz_name,
+            platform=scope.key(),
             fresh=freshness_mark(app.id, to_date, getattr(settings, "CACHE_TTL_SUMMARY", 60)),
         )
         cached_result = cache.get(cache_key)
@@ -487,8 +490,8 @@ class EventSummaryView(APIView):
         if cached_result is not None:
             return Response(with_groups(cached_result, app))
 
-        # Start with events for this app
-        events = Event.objects.filter(app=app)
+        # Start with events for this app, on the platforms asked for
+        events = scope.app_events(app)
 
         # Apply date filters if provided (timezone-aware)
         try:
@@ -503,7 +506,7 @@ class EventSummaryView(APIView):
             )
 
         # Two passes over the range (analytics/summary.py)
-        slices = slices_in(app, from_datetime, to_datetime)
+        slices = scope.slices(app, from_datetime, to_datetime)
         response_data = {"app_name": app.name, **summary_figures(events, slices, tz_name)}
 
         # Cache the result for 1 minute
@@ -537,14 +540,17 @@ class EventCountView(APIView):
         # PERF-022: Cache event count for 1 minute
         from django.core.cache import cache
 
-        cache_key = get_cache_key_with_timezone("event_count", app.id, from_date, to_date, tz_name)
+        scope = platform_scope(request)
+        cache_key = get_cache_key_with_timezone(
+            "event_count", app.id, from_date, to_date, tz_name, platform=scope.key()
+        )
         cached_result = cache.get(cache_key)
 
         if cached_result is not None:
             return Response(cached_result)
 
-        # Start with events for this app
-        events = Event.objects.filter(app=app)
+        # Start with events for this app, on the platforms asked for
+        events = scope.app_events(app)
 
         # Apply date filters if provided (timezone-aware)
         try:
@@ -666,11 +672,11 @@ class GeoSummaryView(APIView):
         tz_name = request.query_params.get("tz", "UTC")
         try:
             limit = min(max(int(request.query_params.get("limit", 20)), 1), 250)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return Response({"error": "limit must be a whole number."}, status=400)
 
-        # Start with events for this app
-        events = Event.objects.filter(app=app)
+        # Start with events for this app, on the platforms asked for
+        events = platform_scope(request).app_events(app)
 
         # Apply date filters if provided (timezone-aware)
         try:
@@ -692,7 +698,7 @@ class GeoSummaryView(APIView):
             .exclude(country="")
             .values("country")
             .annotate(count=Count("id"))
-            .order_by("-count")[:limit]
+            .order_by("-count", "country")[:limit]  # a tie in a steady order
         )
 
         # Add percentage to countries
@@ -864,7 +870,7 @@ class FunnelAnalysisView(APIView):
         # Note: region, device_type, os_version, app_version, locale, screen removed
         # (schema reduction)
         country = request.query_params.get("country")
-        platform = request.query_params.get("platform")
+        scope = platform_scope(request)
 
         # Get step timeout (in minutes) - max time between consecutive steps
         # Sessions are max 2 hours, so this controls how strict the funnel timing is
@@ -890,7 +896,7 @@ class FunnelAnalysisView(APIView):
         grouping = event_groups.from_request(request, app)
         step_names = [grouping.expand([step]) for step in steps]
         cache_params = (
-            f"{steps_param}:{from_date}:{to_date}:{tz_name}:{country}:{platform}:{window_minutes}"
+            f"{steps_param}:{from_date}:{to_date}:{tz_name}:{country}:{scope.key()}:{window_minutes}"
             f":{grouping.key()}"
         )
         cache_hash = hashlib.md5(cache_params.encode()).hexdigest()[:16]
@@ -900,8 +906,8 @@ class FunnelAnalysisView(APIView):
         if cached_result is not None:
             return Response(cached_result)
 
-        # Build base queryset with filters
-        events = Event.objects.filter(app=app)
+        # Build base queryset with filters, on the platforms asked for
+        events = scope.app_events(app)
 
         # Apply filters with support for multiple values
         # Note: Only country and platform remain after schema reduction
@@ -909,13 +915,6 @@ class FunnelAnalysisView(APIView):
             country_list = [c.strip() for c in country.split(",") if c.strip()]
             if country_list:
                 events = events.filter(country__in=country_list)
-
-        if platform:
-            # As sent and as intake names it, so "ios" finds "iOS" (analytics/intake.py)
-            asked = [p.strip() for p in platform.split(",") if p.strip()]
-            platform_list = sorted(set(asked) | {platform_name(p) for p in asked})
-            if platform_list:
-                events = events.filter(platform__in=platform_list)
 
         # Apply date filters (timezone-aware)
         try:
@@ -1004,15 +1003,13 @@ class FunnelAnalysisView(APIView):
         # The sessions with any step's event, from the same filters' session slices: one row or
         # two per session instead of every event (analytics/base_events.py)
         with_steps = (
-            slices_in(app, from_datetime, to_datetime)
+            scope.slices(app, from_datetime, to_datetime)
             .filter(names__overlap=[name for names in step_names for name in names])
             .exclude(session_id__isnull=True)
             .exclude(session_id="")
         )
         if country and country_list:
             with_steps = with_steps.filter(country__in=country_list)
-        if platform and platform_list:
-            with_steps = with_steps.filter(platform__in=platform_list)
         total_sessions = session_count(with_steps)
 
         # Format response (same API contract as before)
@@ -1588,7 +1585,7 @@ class RecentActivityView(APIView):
             try:
                 # Parse ISO format timestamp
                 since_timestamp = datetime.fromisoformat(since_param.replace("Z", "+00:00"))
-            except (ValueError, AttributeError):
+            except ValueError, AttributeError:
                 return Response(
                     {
                         "error": (
@@ -1693,7 +1690,7 @@ def _build_event_filter(app, data):
     try:
         parsed_from = datetime.strptime(date_from, "%Y-%m-%d").date()
         parsed_to = datetime.strptime(date_to, "%Y-%m-%d").date()
-    except (ValueError, TypeError):
+    except ValueError, TypeError:
         return None, Response(
             {"error": "Invalid date format. Use YYYY-MM-DD."}, status=status.HTTP_400_BAD_REQUEST
         )

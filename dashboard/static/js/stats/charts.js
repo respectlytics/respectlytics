@@ -37,10 +37,11 @@ StatsApp.chartAxis = function(labels) {
 };
 
 /**
- * One series over time on a canvas, in its figure's colour (SERIES). Points that are null (an
- * average from too few sessions) leave a gap rather than a spike.
+ * One series over time on a canvas, in its figure's colour (SERIES), or, given `lines`
+ * ([{label, values, color}], Compare), one line per platform in its colour on one scale. Points
+ * that are null (an average from too few sessions) leave a gap rather than a spike.
  */
-function lineChart(id, labels, values, { format = (v) => (v || 0).toLocaleString(), tick = null, stepSize = undefined, series = 'events' } = {}) {
+function lineChart(id, labels, values, { format = (v) => (v || 0).toLocaleString(), tick = null, stepSize = undefined, series = 'events', lines = null } = {}) {
     const [color, rgb] = SERIES[series] || SERIES.events;
     const canvas = document.getElementById(id);
     if (!canvas) return;
@@ -50,11 +51,27 @@ function lineChart(id, labels, values, { format = (v) => (v || 0).toLocaleString
     fill.addColorStop(0, `rgba(${rgb}, 0.24)`);
     fill.addColorStop(1, `rgba(${rgb}, 0)`);
     const few = labels.length <= 8;
+    const each = (lines || []).map(line => ({
+        label: line.label,
+        data: line.values,
+        borderColor: line.color,
+        backgroundColor: 'transparent',
+        borderWidth: 2,
+        tension: 0.3,
+        fill: false,
+        spanGaps: false,
+        pointRadius: few ? 3 : 0,
+        pointBackgroundColor: line.color,
+        pointHoverRadius: 4,
+        pointHoverBackgroundColor: line.color,
+        pointHoverBorderColor: '#f8fafc',
+        pointHoverBorderWidth: 2
+    }));
     StatsApp.charts[id] = new Chart(ctx, {
         type: 'line',
         data: {
             labels,
-            datasets: [{
+            datasets: lines ? each : [{
                 data: values,
                 borderColor: color,
                 backgroundColor: fill,
@@ -79,7 +96,10 @@ function lineChart(id, labels, values, { format = (v) => (v || 0).toLocaleString
                 tooltip: {
                     callbacks: {
                         title: (items) => StatsApp.utils.formatPeriod(labels[items[0].dataIndex], { long: true }),
-                        label: (context) => context.parsed.y === null ? 'Too few sessions' : format(context.parsed.y)
+                        label: (context) => {
+                            const text = context.parsed.y === null ? 'Too few sessions' : format(context.parsed.y);
+                            return lines ? `${context.dataset.label}: ${text}` : text;
+                        }
                     }
                 }
             },
@@ -115,8 +135,9 @@ function shortDuration(seconds) {
  * The Over time card: events, sessions and the average session per period. One period (Today)
  * has no trend to draw, so the card says so once and offers a longer range.
  * @param {Array} points - [{date, count, unique_sessions, avg_session_length_seconds, sessions_with_duration}], oldest first
+ * @param {Object|null} perPlatform - Compare: {platform: points like those}, each drawn as its own line
  */
-function renderOverTime(points) {
+function renderOverTime(points, perPlatform = null) {
     const charts = document.getElementById('overTimeCharts');
     const note = document.getElementById('overTimeNote');
     if (!charts || !note) return;
@@ -136,18 +157,34 @@ function renderOverTime(points) {
     charts.hidden = false;
     note.hidden = true;
     const labels = data.map(p => p.date);
+    // Compare: the platforms' names in each chart's title instead of the figure's own dot
+    const platforms = perPlatform ? Object.keys(perPlatform) : [];
+    charts.querySelectorAll('[data-series-dot]').forEach(el => { el.hidden = Boolean(perPlatform); });
+    charts.querySelectorAll('[data-platform-legend]').forEach(el => { el.innerHTML = perPlatform ? StatsApp.platforms.legend() : ''; });
+    // Each platform's points by period, read against the periods of the whole
+    const byPeriod = Object.fromEntries(platforms.map(name =>
+        [name, new Map((perPlatform[name] || []).map(p => [p.date, p]))]));
+    const linesOf = (read) => perPlatform
+        ? platforms.map(name => ({ label: name, color: StatsApp.platforms.color(name), values: labels.map(date => read(byPeriod[name].get(date) || {})) }))
+        : null;
     lineChart('eventsChart', labels, data.map(p => p.count || 0), {
-        format: (v) => `${v.toLocaleString()} events`
+        format: (v) => `${v.toLocaleString()} events`,
+        lines: linesOf(p => p.count || 0)
     });
     lineChart('dauChart', labels, data.map(p => p.unique_sessions || 0), {
         format: (v) => `${v.toLocaleString()} sessions`,
-        series: 'sessions'
+        series: 'sessions',
+        lines: linesOf(p => p.unique_sessions || 0)
     });
     // An average from fewer than 10 sessions is left out rather than drawn as a spike
-    const durations = data.map(p => {
+    const durationOf = (p) => {
         const sample = p.sessions_with_duration !== undefined ? p.sessions_with_duration : (p.unique_sessions || 0);
         return sample >= 10 && p.avg_session_length_seconds ? p.avg_session_length_seconds : null;
-    });
+    };
+    const durationLines = linesOf(durationOf);
+    const durations = durationLines
+        ? labels.map((_, i) => durationLines.map(l => l.values[i]).find(v => v !== null) ?? null)
+        : data.map(durationOf);
     const durationEmpty = document.getElementById('durationEmpty');
     const durationBox = document.getElementById('durationChart')?.parentElement;
     const anyDuration = durations.some(v => v !== null);
@@ -155,13 +192,15 @@ function renderOverTime(points) {
     if (durationBox) durationBox.hidden = !anyDuration;
     if (anyDuration) {
         // ticks on whole minutes (or seconds for short sessions), at most four of them
-        const longest = Math.max(...durations.filter(v => v !== null), 1);
+        const all = durationLines ? durationLines.flatMap(l => l.values) : durations;
+        const longest = Math.max(...all.filter(v => v !== null), 1);
         const stepSize = [15, 30, 60, 120, 300, 600, 900, 1800, 3600].find(step => longest / step <= 4) || 3600;
         lineChart('durationChart', labels, durations, {
             format: (v) => `${shortDuration(v)} on average`,
             tick: (value) => (value ? shortDuration(value) : '0'),
             stepSize,
-            series: 'duration'
+            series: 'duration',
+            lines: durationLines
         });
     }
 }
@@ -189,7 +228,7 @@ StatsApp.barRow = function(row) {
  * lighter steps of the brand's colour and written out under it, and one per event in no group;
  * the ten largest, each with its share of every event in the range.
  */
-function createEventsTypeChart(eventsByName, eventGroups) {
+function createEventsTypeChart(eventsByName, eventGroups, perPlatform = StatsApp.state.summariesByPlatform || null) {
     const list = document.getElementById('eventsTypeList');
     if (!list) return;
     const esc = StatsApp.utils.escapeHtml;
@@ -213,6 +252,23 @@ function createEventsTypeChart(eventsByName, eventGroups) {
     StatsApp.state.eventTypeRows = rows;
     const largest = rows[0].total || 1;
     const share = (n, of) => `${Math.round((n / of) * 100)}%`;
+
+    // Compare: each row's bar split into its platforms, and each platform's count under it
+    if (perPlatform) {
+        const platforms = Object.keys(perPlatform);
+        const countOn = (name, row) => row.parts.reduce((sum, [event]) =>
+            sum + (((perPlatform[name] || {}).events_by_name || {})[event] || 0), 0);
+        list.innerHTML = rows.map(row => {
+            const counts = Object.fromEntries(platforms.map(name => [name, countOn(name, row)]));
+            return StatsApp.barRow({
+                name: row.group && window.EventGroups ? EventGroups.name(row.label) : esc(row.label),
+                value: `${row.total.toLocaleString()} <span class="ml-1 text-slate-400">${share(row.total, total)}</span>`,
+                parts: platforms.map(name => ({ pct: (counts[name] / largest) * 100, color: StatsApp.platforms.color(name) })),
+                extra: StatsApp.platforms.figures(Object.fromEntries(platforms.map(name => [name, counts[name].toLocaleString()])), { className: 'mt-1.5 text-xs text-slate-400' })
+            });
+        }).join('');
+        return;
+    }
 
     list.innerHTML = rows.map(row => {
         const name = row.group && window.EventGroups ? EventGroups.name(row.label) : esc(row.label);
@@ -240,7 +296,7 @@ function createEventsTypeChart(eventsByName, eventGroups) {
  * view, so a long list never makes the page long (owner, 2026-10-25).
  * @param {Array} countries - [{country, count, sessions, conversions, conversion_rate}], rate in percent
  */
-function renderCountriesList(countries) {
+function renderCountriesList(countries, perPlatform = StatsApp.state.countriesByPlatform || null) {
     const list = document.getElementById('countriesList');
     const more = document.getElementById('countriesMore');
     const rateHead = document.getElementById('countriesRateHead');
@@ -261,13 +317,25 @@ function renderCountriesList(countries) {
     const shown = open ? rows : rows.slice(0, 5);
     const box = document.getElementById('countriesBox');
     if (box) box.classList.toggle('scroll-box', open);
+    // Compare: each platform's figure under the country's, with the platform's dot
+    const platforms = perPlatform ? Object.keys(perPlatform) : [];
+    const of = Object.fromEntries(platforms.map(name =>
+        [name, new Map((perPlatform[name] || []).map(x => [x.country, x]))]));
+    const split = (c, read) => platforms.length
+        ? `<span class="mt-0.5 flex justify-end gap-x-2.5 text-xs text-slate-400">${platforms.map(name => {
+            const x = of[name].get(c.country);
+            return `<span class="inline-flex items-center gap-1"><span class="h-1.5 w-1.5 rounded-full" style="background:${StatsApp.platforms.color(name)}" aria-hidden="true"></span><span class="sr-only">${esc(name)} </span>${x ? read(x) : '-'}</span>`;
+        }).join('')}</span>`
+        : '';
+    const legend = document.getElementById('countriesPlatformLegend');
+    if (legend) legend.innerHTML = platforms.length ? StatsApp.platforms.legend() : '';
     list.innerHTML = shown.map(c => `
         <tr>
             <td class="whitespace-normal">
                 <span class="flex items-center gap-2"><span class="flex-none text-base leading-none" aria-hidden="true">${StatsApp.utils.getCountryFlag(c.country)}</span><span class="min-w-0 text-slate-100">${esc(StatsApp.utils.getCountryName(c.country))}</span></span>
             </td>
-            <td class="text-right">${(c.sessions || 0).toLocaleString()}</td>
-            ${withRate ? `<td class="text-right">${(c.conversion_rate || 0).toFixed(1)}%</td>` : ''}
+            <td class="text-right">${(c.sessions || 0).toLocaleString()}${split(c, x => (x.sessions || 0).toLocaleString())}</td>
+            ${withRate ? `<td class="text-right">${(c.conversion_rate || 0).toFixed(1)}%${split(c, x => `${(x.conversion_rate || 0).toFixed(1)}%`)}</td>` : ''}
         </tr>`).join('');
     if (more) {
         more.hidden = rows.length <= 5;

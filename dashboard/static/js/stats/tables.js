@@ -88,6 +88,16 @@ function renderPeriodDetailsTable() {
         </th>`;
     };
     const first = { day: 'Day', week: 'Week', month: 'Month' }[StatsApp.state.currentGranularity] || 'Day';
+    // Compare: each platform's figure under the period's, with the platform's dot (stats/platforms.js)
+    const perPlatform = StatsApp.state.periodsByPlatform || null;
+    const platforms = perPlatform ? Object.keys(perPlatform) : [];
+    const byDate = Object.fromEntries(platforms.map(name => [name, new Map((perPlatform[name] || []).map(p => [p.date, p]))]));
+    const split = (row, read) => platforms.length
+        ? `<span class="mt-0.5 flex justify-end gap-x-2.5 text-xs text-slate-400">${platforms.map(name => {
+            const p = byDate[name].get(row.date) || {};
+            return `<span class="inline-flex items-center gap-1"><span class="h-1.5 w-1.5 rounded-full" style="background:${StatsApp.platforms.color(name)}" aria-hidden="true"></span><span class="sr-only">${StatsApp.utils.escapeHtml(name)} </span>${read(p).toLocaleString()}</span>`;
+        }).join('')}</span>`
+        : '';
 
     container.innerHTML = `
         <table class="stats-table">
@@ -101,9 +111,9 @@ function renderPeriodDetailsTable() {
             <tbody>${shown.map(row => `
                 <tr>
                     <td class="text-slate-100">${StatsApp.utils.formatPeriod(row.date, { long: true })}</td>
-                    <td class="text-right text-slate-50">${(row.count || 0).toLocaleString()}</td>
+                    <td class="text-right text-slate-50">${(row.count || 0).toLocaleString()}${split(row, p => p.count || 0)}</td>
                     <td class="text-right">${formatChange(row.eventsChange)}</td>
-                    <td class="text-right text-slate-50">${row.sessions.toLocaleString()}</td>
+                    <td class="text-right text-slate-50">${row.sessions.toLocaleString()}${split(row, p => p.unique_sessions || 0)}</td>
                     <td class="text-right">${formatChange(row.sessionsChange)}</td>
                 </tr>`).join('')}
             </tbody>

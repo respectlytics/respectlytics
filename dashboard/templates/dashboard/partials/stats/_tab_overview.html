@@ -108,15 +108,15 @@ Each figure has its own colour, on its tile and its chart alike (stats/charts.js
         <div id="overTimeCharts" class="loads mt-5">
             <div class="grid grid-cols-1 gap-6 lg:grid-cols-3">
                 <div>
-                    <h4 class="flex items-center gap-2 text-sm font-medium text-slate-300"><span class="h-2 w-2 rounded-full bg-indigo-400" aria-hidden="true"></span>Events</h4>
+                    <h4 class="flex items-center gap-2 text-sm font-medium text-slate-300"><span class="h-2 w-2 rounded-full bg-indigo-400" aria-hidden="true" data-series-dot></span>Events<span data-platform-legend></span></h4>
                     <div class="chart-box mt-3"><canvas id="eventsChart" role="img" aria-label="Events over time"></canvas></div>
                 </div>
                 <div>
-                    <h4 class="flex items-center gap-2 text-sm font-medium text-slate-300"><span class="h-2 w-2 rounded-full bg-sky-400" aria-hidden="true"></span>Sessions</h4>
+                    <h4 class="flex items-center gap-2 text-sm font-medium text-slate-300"><span class="h-2 w-2 rounded-full bg-sky-400" aria-hidden="true" data-series-dot></span>Sessions<span data-platform-legend></span></h4>
                     <div class="chart-box mt-3"><canvas id="dauChart" role="img" aria-label="Sessions over time"></canvas></div>
                 </div>
                 <div>
-                    <h4 class="flex items-center gap-2 text-sm font-medium text-slate-300"><span class="h-2 w-2 rounded-full bg-violet-400" aria-hidden="true"></span>Average session</h4>
+                    <h4 class="flex items-center gap-2 text-sm font-medium text-slate-300"><span class="h-2 w-2 rounded-full bg-violet-400" aria-hidden="true" data-series-dot></span>Average session<span data-platform-legend></span></h4>
                     <div class="chart-box mt-3"><canvas id="durationChart" role="img" aria-label="Average session over time"></canvas></div>
                     <div id="durationEmpty" hidden class="chart-box mt-3">
                         <p class="flex h-full items-center justify-center text-center text-sm text-slate-400">Too few sessions to average yet.</p>
@@ -139,6 +139,7 @@ Each figure has its own colour, on its tile and its chart alike (stats/charts.js
                 <span class="icon-chip h-8 w-8 rounded-lg bg-sky-400/10 text-sky-300 ring-sky-300/25">{% include 'partials/icon.html' with name='globe' size='h-4 w-4' %}</span>
                 <h3 id="countriesTitle" class="card-title">Countries</h3>
                 {% include 'partials/help.html' with id="helpCountries" label="About countries" text="Sessions by the country their events were sent from. The conversion rate is the share of a country's sessions with a conversion event." %}
+                <span id="countriesPlatformLegend" class="hidden text-sm sm:inline"></span>
             </div>
             <button type="button" onclick="toggleGlobeFullscreen()" id="globeFullscreenBtn" aria-label="Show the map full screen" title="Full screen"
                     class="flex h-9 w-9 flex-none items-center justify-center rounded-lg border border-white/15 text-slate-300 transition-colors hover:bg-white/5 hover:text-slate-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-400">{% include 'partials/icon.html' with name='expand' size='h-4 w-4' %}</button>
@@ -173,6 +174,7 @@ Each figure has its own colour, on its tile and its chart alike (stats/charts.js
                 <span class="icon-chip h-8 w-8 rounded-lg bg-indigo-400/10 text-indigo-300 ring-indigo-300/25">{% include 'partials/icon.html' with name='layers' size='h-4 w-4' %}</span>
                 <h3 id="eventsTypeTitle" class="card-title">Events by type</h3>
                 {% include 'partials/help.html' with id="helpEventsType" label="About events by type" text="Your 10 most sent events, each with its share of every event in the range. Events named as kinds of one event, such as purchase_light and purchase_pro, count together as purchase. See and change the groups in Event groups." %}
+                <span id="eventsTypePlatformLegend" class="hidden text-sm sm:inline"></span>
             </div>
             <div class="loads mt-4"><ul id="eventsTypeList"></ul></div>
         </section>

@@ -33,12 +33,16 @@
 </div>
 {% else %}
 <div class="space-y-6">
-    <div>
-        <div class="flex items-center gap-2">
-            <h1 class="app-title">Funnels</h1>
-            {% include 'partials/help.html' with id="helpFunnel" label="About funnels" text="A funnel follows each session on its own, from one step to the next, within that session. A session lasts at most 2 hours, and nothing follows a person from one session to the next." %}
+    <div class="flex flex-wrap items-start justify-between gap-4">
+        <div>
+            <div class="flex items-center gap-2">
+                <h1 class="app-title">Funnels</h1>
+                {% include 'partials/help.html' with id="helpFunnel" label="About funnels" text="A funnel follows each session on its own, from one step to the next, within that session. A session lasts at most 2 hours, and nothing follows a person from one session to the next." %}
+            </div>
+            <p class="app-lead">How many sessions take each step, in order</p>
         </div>
-        <p class="app-lead">How many sessions take each step, in order</p>
+        {# All platforms, one, or each side by side, as on the stats pages (stats/platforms.js) #}
+        {% include 'dashboard/partials/_platform_pills.html' %}
     </div>
 
     <section class="card" aria-labelledby="stepsTitle">
@@ -103,7 +107,6 @@
                     <select id="filterTypeSelect" class="field w-auto min-w-[11rem]">
                         <option value="">Choose one</option>
                         <option value="country">Country</option>
-                        <option value="platform">Platform</option>
                         <option value="dateRange">Dates</option>
                     </select>
                 </div>
@@ -251,8 +254,13 @@
 {% endif %}
 {% endblock %}
 <script src="{% static 'js/event-groups.js' %}"></script>
+<script src="{% static 'js/stats/platforms.js' %}"></script>
 <script>
 const appKey = '{{ app_key }}';
+// The platform control: a change analyzes the funnel again once it has been analyzed
+StatsApp.platforms.init(JSON.parse(document.getElementById('platformList').textContent) || [],
+    JSON.parse(document.getElementById('platformColors').textContent) || {});
+StatsApp.platforms.onChange(() => { if (currentFunnelData) analyzeFunnel(); });
 // The public demo (demo/funnel.html): its sample funnel, shown built and not changed
 const DEMO_STEPS = {% if demo %}{{ demo_steps|safe }}{% else %}null{% endif %};
 const appSlug = '{{ app_slug }}';
@@ -634,8 +642,7 @@ function handleDragEnd() {
 
 // Store filter options from API
 let filterOptionsData = {
-    countries: [],
-    platforms: []
+    countries: []
 };
 
 // Active filters (applied filters as chips)
@@ -644,8 +651,8 @@ let currentFilterType = null;
 
 // Filter type mappings
 const filterTypeMeta = {
-    country: { label: 'Country', dataKey: 'countries', apiParam: 'country' },
-    platform: { label: 'Platform', dataKey: 'platforms', apiParam: 'platform' }
+    // the platform is the page's own control, beside the title (stats/platforms.js)
+    country: { label: 'Country', dataKey: 'countries', apiParam: 'country' }
 };
 
 async function loadFilterOptions() {
@@ -723,8 +730,7 @@ function showFilterValueSelect(filterType) {
     options.forEach(option => {
         const opt = document.createElement('option');
         opt.value = option;
-        // a country by its name, a platform as people write it (stats/utils.js has no place here)
-        opt.textContent = filterType === 'country' ? countryName(option) : platformName(option);
+        opt.textContent = countryName(option);
         select.appendChild(opt);
     });
 }
@@ -835,10 +841,6 @@ function countryName(code) {
     }
 }
 
-function platformName(value) {
-    return { ios: 'iOS', android: 'Android', web: 'Web', macos: 'macOS' }[String(value).toLowerCase()] || value;
-}
-
 function renderActiveFilters() {
     const container = document.getElementById('activeFiltersChips');
     const countText = document.getElementById('activeFiltersCount');
@@ -855,7 +857,7 @@ function renderActiveFilters() {
         } else {
             const meta = filterTypeMeta[filterType];
             values.forEach(value => {
-                const shown = filterType === 'country' ? countryName(value) : platformName(value);
+                const shown = countryName(value);
                 container.appendChild(createFilterChip(`${meta.label}: ${shown}`, () => removeFilter(filterType, value)));
                 chipCount++;
             });
@@ -942,16 +944,19 @@ async function analyzeFunnel() {
     Object.entries(filterParams).forEach(([key, value]) => params.append(key, value));
 
     try {
-        const response = await fetch(`/api/v1/events/funnel/?${params}`, {
-            headers: { 'X-App-Key': appKey }
-        });
+        const funnelUrl = `/api/v1/events/funnel/?${params}`;
+        // Compare: the same funnel on each platform, beside it
+        const [response, perPlatform] = await Promise.all([
+            fetch(StatsApp.platforms.scoped(funnelUrl), { headers: { 'X-App-Key': appKey } }),
+            StatsApp.platforms.compare() ? StatsApp.platforms.each(funnelUrl, null, { headers: { 'X-App-Key': appKey } }) : null
+        ]);
         if (!response.ok) {
             const error = await response.json().catch(() => ({}));
             throw new Error(error.error || 'The funnel could not be analyzed. Try again.');
         }
         const data = await response.json();
         currentFunnelData = data;
-        renderFunnel(data);
+        renderFunnel(data, perPlatform);
         document.getElementById('funnelLoading').hidden = true;
         document.getElementById('funnelData').hidden = false;
         // Load timing data in parallel (don't block the UI)
@@ -996,9 +1001,11 @@ async function loadTimingData(steps, filterParams) {
     if (filterParams.platform) params.append('platform', filterParams.platform);
 
     try {
-        const response = await fetch(`/api/v1/analytics/step-timing/?${params}`, {
-            headers: { 'X-App-Key': appKey }
-        });
+        const timingUrl = `/api/v1/analytics/step-timing/?${params}`;
+        const [response, perPlatform] = await Promise.all([
+            fetch(StatsApp.platforms.scoped(timingUrl), { headers: { 'X-App-Key': appKey } }),
+            StatsApp.platforms.compare() ? StatsApp.platforms.each(timingUrl, null, { headers: { 'X-App-Key': appKey } }) : null
+        ]);
 
         if (!response.ok) {
             throw new Error('Failed to load timing data');
@@ -1006,7 +1013,7 @@ async function loadTimingData(steps, filterParams) {
 
         const data = await response.json();
         currentTimingData = data;
-        renderTimingData(data);
+        renderTimingData(data, perPlatform);
 
         document.getElementById('timingLoading').classList.add('hidden');
         document.getElementById('timingData').classList.remove('hidden');
@@ -1041,7 +1048,7 @@ function formatDuration(seconds) {
 /**
  * Render the timing data table and summary
  */
-function renderTimingData(data) {
+function renderTimingData(data, perPlatform = null) {
     const tbody = document.getElementById('timingTableBody');
     const transitions = data.transitions || [];
     const summary = data.funnel_summary || {};
@@ -1074,6 +1081,14 @@ function renderTimingData(data) {
     document.getElementById('summaryMeanTime').textContent = formatDuration(summary.mean_total_seconds);
     document.getElementById('summaryCompletionRate').textContent =
         summary.completion_rate !== undefined ? `${(summary.completion_rate * 100).toFixed(1)}%` : '-';
+
+    // Compare: each platform's median and share that took every step, under the figure for all
+    document.querySelectorAll('#timingData .platform-figures').forEach(el => el.remove());
+    if (perPlatform) {
+        const each = (read) => Object.fromEntries(Object.entries(perPlatform).map(([name, d]) => [name, read((d && d.funnel_summary) || {})]));
+        document.getElementById('summaryMedianTime').insertAdjacentHTML('afterend', StatsApp.platforms.figures(each(x => formatDuration(x.median_total_seconds))));
+        document.getElementById('summaryCompletionRate').insertAdjacentHTML('afterend', StatsApp.platforms.figures(each(x => (x.completion_rate !== undefined ? `${(x.completion_rate * 100).toFixed(1)}%` : '-'))));
+    }
 }
 
 let currentTimingData = null;
@@ -1082,15 +1097,41 @@ let currentTimingData = null;
  * The funnel: each step as a bar of the sessions that reached it, against the first step, with
  * the sessions lost since the step before drawn faint in rose beside it and written under it.
  */
-function renderFunnel(data) {
+function renderFunnel(data, perPlatform = null) {
     const container = document.getElementById('funnelVisualization');
     const funnel = data.funnel || [];
     const firstCount = funnel[0]?.count || 0;
     const lastCount = funnel[funnel.length - 1]?.count || 0;
+    const reached = (f) => {
+        const steps = (f && f.funnel) || [];
+        const first = steps[0]?.count || 0;
+        return first > 0 ? `${(((steps[steps.length - 1]?.count || 0) / first) * 100).toFixed(1)}%` : '0%';
+    };
 
     document.getElementById('totalSessions').textContent = (data.total_sessions_analyzed || 0).toLocaleString();
     document.getElementById('conversionRate').textContent = firstCount > 0 ? `${((lastCount / firstCount) * 100).toFixed(1)}%` : '0%';
     document.getElementById('totalDropOff').textContent = (firstCount - lastCount).toLocaleString();
+    document.querySelectorAll('#funnelData .platform-figures').forEach(el => el.remove());
+
+    if (perPlatform) {
+        // Compare: each platform's sessions and share that reached the last step, then every
+        // step as a bar per platform, against that platform's own first step
+        const names = Object.keys(perPlatform);
+        const each = (read) => Object.fromEntries(names.map(name => [name, read(perPlatform[name])]));
+        document.getElementById('totalSessions').insertAdjacentHTML('afterend', StatsApp.platforms.figures(each(f => ((f && f.total_sessions_analyzed) || 0).toLocaleString())));
+        document.getElementById('conversionRate').insertAdjacentHTML('afterend', StatsApp.platforms.figures(each(reached)));
+        container.innerHTML = funnel.map((step, index) => StatsApp.platforms.barRows(
+            `<span class="flex min-w-0 items-baseline gap-3"><span class="flex h-6 w-6 flex-none items-center justify-center rounded-full bg-indigo-400/15 text-xs font-semibold text-indigo-200" aria-hidden="true">${index + 1}</span><span class="min-w-0 break-words font-medium text-slate-50">${EventGroups.name(step.step, { plain: true })}</span></span>`,
+            each(f => {
+                const steps = (f && f.funnel) || [];
+                const first = steps[0]?.count || 0;
+                const count = steps[index]?.count || 0;
+                const pct = first > 0 ? (count / first) * 100 : 0;
+                return { pct, value: `<span class="font-semibold">${count.toLocaleString()}</span> <span class="text-slate-400">${pct.toFixed(1)}%</span>` };
+            })
+        ).replace('py-2.5 first:pt-0', 'border-t border-white/10 py-4 first:border-t-0 first:pt-0')).join('');
+        return;
+    }
 
     container.innerHTML = funnel.map((step, index) => {
         const prevCount = index > 0 ? funnel[index - 1].count : firstCount;

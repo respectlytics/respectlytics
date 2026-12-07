@@ -90,6 +90,12 @@ TO = _query("to", "Last day, YYYY-MM-DD. Without it, up to now.")
 TZ = _query("tz", "The time zone the days are counted in, such as Europe/Berlin. Default UTC.")
 PLATFORM = "Only this platform: ios, android, web or other"
 COUNTRY = "Only this country, in two letters, such as SE"
+# Every read of the app's figures takes it (analytics/platforms.py), one platform or several
+PLATFORMS = _query(
+    "platform",
+    "Only these platforms, separated by commas: ios, android, web or other, such as ios or "
+    "ios,android. Default every platform.",
+)
 
 FILTER_BODY = openapi.Parameter(
     "filters",
@@ -118,7 +124,7 @@ SECRET_KEY_OPERATIONS = {
         "events whose names start with the same word (`purchase_light` and `purchase_pro` are "
         "`purchase`), and the groups the app's owner made in the dashboard. A group is worked "
         "out from every event the app has sent, so it is the same in every range.",
-        [WHICH_APP, FROM, TO, TZ],
+        [WHICH_APP, FROM, TO, TZ, PLATFORMS],
         {
             "app_name": "Recipe Box",
             "total_events": 1520,
@@ -147,7 +153,7 @@ SECRET_KEY_OPERATIONS = {
     ("/api/v1/events/count/", "GET"): (
         "Count",
         "How many events arrived in a range of days.",
-        [WHICH_APP, FROM, TO, TZ],
+        [WHICH_APP, FROM, TO, TZ, PLATFORMS],
         {"total_events": 1520, "date_range": {"from": "2026-10-01", "to": "2026-10-31"}},
     ),
     ("/api/v1/events/event-types/", "GET"): (
@@ -163,7 +169,14 @@ SECRET_KEY_OPERATIONS = {
     ("/api/v1/events/geo-summary/", "GET"): (
         "Countries",
         "Events per country for a range of days.",
-        [WHICH_APP, FROM, TO, TZ, _query("limit", "At most this many countries. Default 20.")],
+        [
+            WHICH_APP,
+            FROM,
+            TO,
+            TZ,
+            PLATFORMS,
+            _query("limit", "At most this many countries. Default 20."),
+        ],
         {
             "app_name": "Recipe Box",
             "total_events": 1520,
@@ -188,7 +201,7 @@ SECRET_KEY_OPERATIONS = {
             FROM,
             TO,
             TZ,
-            _query("platform", f"{PLATFORM}."),
+            PLATFORMS,
             _query("country", f"{COUNTRY}."),
             _query(
                 "window_minutes",

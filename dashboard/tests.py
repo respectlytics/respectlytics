@@ -155,6 +155,57 @@ class AppListTest(TestCase):
             self.assertIn('aria-label="Events each day over the last 14 days"', card(name))
             self.assertIn("events in the last 7 days", card(name))
 
+    def test_each_card_has_its_week_on_each_platform_and_side_by_side(self):
+        both = App.objects.create(name="Both", user=self.user)
+        for platform, minutes in [("iOS", 5), ("iOS", 60), ("Android", 30), ("iOS", 60 * 24 * 9)]:
+            Event.objects.create(
+                app=both,
+                event_name="app_open",
+                session_id="s" * 32,
+                platform=platform,
+                timestamp=timezone.now() - timedelta(minutes=minutes),
+            )
+        android = App.objects.create(name="Android only", user=self.user)
+        Event.objects.create(
+            app=android,
+            event_name="app_open",
+            session_id="t" * 32,
+            platform="Android",
+            timestamp=timezone.now(),
+        )
+        html = self.page()
+
+        def view(app, name):
+            at = html.index(f'data-platform-view="{name}"', html.index(f">{app}</a>"))
+            # a view runs to the next one, and Compare, the last, to the end of its chart
+            if name == "compare":
+                return html[at : html.index("</svg>", html.index("app-spark", at))]
+            return html[at : html.index("data-platform-view", at + 20)]
+
+        # the control lists every platform any app sent, iOS first, and Compare
+        pills = html[
+            html.index('id="platformPills"') : html.index(
+                "</div>", html.index('id="platformPills"')
+            )
+        ]
+        self.assertLess(pills.index(">iOS<"), pills.index(">Android<"))
+        self.assertIn('data-platform="compare"', pills)
+        self.assertIn(">3</span>", view("Both", "all"))
+        self.assertIn(">2</span>", view("Both", "iOS"))  # and 1 the week before: 100% more
+        self.assertIn("100%<span", view("Both", "iOS"))
+        self.assertIn(">1</span>", view("Both", "Android"))
+        compare = view("Both", "compare")
+        self.assertIn(
+            'aria-label="Events each day over the last 14 days, one line per platform"', compare
+        )
+        self.assertIn('stroke="#60a5fa"', compare)  # iOS blue
+        self.assertIn('stroke="#fb923c"', compare)  # Android orange
+        # an app without iOS has no iOS view: the page's script shows that it has no events there
+        card = html[html.index(">Android only</a>") :]
+        self.assertNotIn(
+            'data-platform-view="iOS"', card[: card.index('data-platform-view="none"')]
+        )
+
     def test_an_apps_hue_is_its_own_and_never_changes(self):
         from dashboard.views import APP_HUES
 

@@ -15,6 +15,7 @@ from django.shortcuts import redirect, render
 from django.views.decorators.http import require_http_methods, require_POST
 
 from analytics.models import App, DeletionLog, Event
+from analytics.platforms import platform_context
 from analytics.security_logger import SecurityEvent, log_security_event
 
 
@@ -56,6 +57,8 @@ def stats_view(request, app_slug=None):
             "preferred_conversion_events": json.dumps(app.preferred_conversion_events or []),
             # Until the first event the page checks every few seconds (one indexed row)
             "waiting_for_first_event": not Event.objects.filter(app=app).exists(),
+            # The platform control: all platforms, one, or each side by side
+            **platform_context(app),
         }
         return render(request, "dashboard/stats.html", context)
     except App.DoesNotExist:
@@ -74,7 +77,13 @@ def funnel_view(request, app_slug=None):
 
     try:
         app = App.objects.get(slug=app_slug, user=request.user)
-        context = {"app_key": str(app.id), "app": app, "app_name": app.name, "app_slug": app.slug}
+        context = {
+            "app_key": str(app.id),
+            "app": app,
+            "app_name": app.name,
+            "app_slug": app.slug,
+            **platform_context(app),
+        }
         return render(request, "dashboard/funnel.html", context)
     except App.DoesNotExist:
         messages.error(request, "App not found or you do not have permission to access it.")

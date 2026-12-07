@@ -241,7 +241,9 @@ StatsApp.utils = {
      * @returns {Promise<Response>} - Fetch response promise
      */
     fetchJSON: function(url, options = {}) {
-        const finalUrl = StatsApp.utils.addCacheBuster(url);
+        // One platform chosen: every read of the app's data is that platform's (stats/platforms.js)
+        const scoped = StatsApp.platforms ? StatsApp.platforms.scoped(url) : url;
+        const finalUrl = StatsApp.utils.addCacheBuster(scoped);
         const defaultOptions = {
             cache: 'no-store',
             headers: {

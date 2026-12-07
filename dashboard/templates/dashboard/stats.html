@@ -20,6 +20,7 @@
 <div class="border-b border-white/10 bg-[#0f172a] px-4 py-3 md:px-6 lg:px-12 lg:py-4">
     <div class="flex flex-wrap items-center gap-2 lg:gap-3">
         <h2 id="viewTitle" class="app-title sr-only lg:not-sr-only lg:mr-auto">Overview</h2>
+        {% include "dashboard/partials/_platform_pills.html" %}
         {% block date_controls %}
         <div class="seg" id="datePresetPills" role="group" aria-label="Date range" data-date-control data-page-filter>
             <button type="button" data-preset="today" aria-pressed="true" onclick="setDatePreset('today')">Today</button>
@@ -254,6 +255,7 @@
 <!-- Stats JavaScript Modules -->
 <script src="{% static 'js/event-groups.js' %}"></script>
 <script src="{% static 'js/stats/utils.js' %}"></script>
+<script src="{% static 'js/stats/platforms.js' %}"></script>
 <script src="{% static 'js/stats/core.js' %}"></script>
 <script src="{% static 'js/stats/filters.js' %}"></script>
 <script src="{% static 'js/stats/tabs.js' %}"></script>
@@ -296,6 +298,18 @@ StatsApp.state.selectedConversionEvents = StatsConfig.preferredConversionEvents;
 StatsApp.state.availableEventTypes = [];
 StatsApp.state.currentDatePreset = 'today';
 StatsApp.state.currentData = null;
+
+// The platform control: one platform narrows every request, Compare draws each platform side by
+// side (stats/platforms.js); a change reloads what the open tab shows
+StatsApp.platforms.init(
+    JSON.parse(document.getElementById('platformList').textContent || '[]') || [],
+    JSON.parse(document.getElementById('platformColors').textContent || '{}') || {}
+);
+StatsApp.platforms.onChange(() => {
+    Object.keys(StatsApp.tabDataCache).forEach(key => delete StatsApp.tabDataCache[key]);
+    if ((StatsApp.currentTab || 'overview') === 'overview') loadStats();
+    else loadTabData(StatsApp.currentTab);
+});
 
 // Legacy global variables for compatibility (modules will migrate to StatsApp.state)
 let currentData = null;
@@ -549,10 +563,15 @@ async function loadStats(silent = false) {
                 console.error('[loadStats]', url.split('?')[0], err);
                 return { ok: false, data: fallback };
             });
-        const [summaryResult, dauResult, globeResult] = await Promise.all([
+        // Compare: the same three answers once per platform as well (stats/platforms.js)
+        const compare = StatsApp.platforms.compare();
+        const [summaryResult, dauResult, globeResult, summaries, daus, globes] = await Promise.all([
             ask(summaryUrl, null),
             ask(dauUrl, null),
-            ask(countriesUrl(), { data: [] })
+            ask(countriesUrl(), { data: [] }),
+            compare ? StatsApp.platforms.each(summaryUrl, null) : null,
+            compare ? StatsApp.platforms.each(dauUrl, null) : null,
+            compare ? StatsApp.platforms.each(countriesUrl(), { data: [] }) : null
         ]);
 
         const summaryData = summaryResult.data;
@@ -587,17 +606,32 @@ async function loadStats(silent = false) {
         document.getElementById('activeSessions').textContent = (sessions || 0).toLocaleString();
         const average = dauData && dauData.summary ? dauData.summary.avg_session_length_seconds : null;
         document.getElementById('avgSessionLength').textContent = formatDuration(average);
+        // Compare: each platform's figure under the figure for all of them
+        document.querySelectorAll('#tab-overview .platform-figures').forEach(el => el.remove());
+        if (compare) {
+            const each = (read) => Object.fromEntries(StatsApp.platforms.names().map(name => [name, read(name)]));
+            const dauOf = (name) => (daus[name] && daus[name].summary) || {};
+            const under = (id, values) => document.getElementById(id).insertAdjacentHTML('afterend', StatsApp.platforms.figures(values));
+            under('totalEvents', each(name => ((summaries[name] || {}).total_events || 0).toLocaleString()));
+            under('activeSessions', each(name => (dauOf(name).total_sessions || 0).toLocaleString()));
+            under('avgSessionLength', each(name => formatDuration(dauOf(name).avg_session_length_seconds)));
+        }
 
         // The trend and the table, oldest period first
-        const points = periods.map(p => ({
+        const pointsOf = (answer) => (((answer && answer.active_sessions) || []).map(p => ({
             date: p.period,
             count: p.total_events || 0,
             unique_sessions: p.unique_sessions || 0,
             avg_session_length_seconds: p.avg_session_length_seconds || null,
             sessions_with_duration: p.sessions_with_duration
-        })).reverse();
+        })).reverse());
+        const points = pointsOf(dauData);
+        const perPlatform = compare
+            ? Object.fromEntries(StatsApp.platforms.names().map(name => [name, pointsOf(daus[name])]))
+            : null;
+        StatsApp.state.periodsByPlatform = perPlatform;  // the table by period reads it (tables.js)
         if (points.length) {
-            renderOverTime(points);
+            renderOverTime(points, perPlatform);
             createDailyTable(points);
         } else if (currentDatePreset === 'today' && summaryData.total_events > 0) {
             // Today without a period from the sessions answer: one row from the summary
@@ -609,8 +643,14 @@ async function loadStats(silent = false) {
             createDailyTable(summaryData.events_by_day || []);
         }
 
-        createEventsTypeChart(summaryData.events_by_name || {}, summaryData.event_groups || []);
+        StatsApp.state.summariesByPlatform = summaries;  // events by type reads it again when groups change
+        createEventsTypeChart(summaryData.events_by_name || {}, summaryData.event_groups || [], summaries);
+        const typeLegend = document.getElementById('eventsTypePlatformLegend');
+        if (typeLegend) typeLegend.innerHTML = compare ? StatsApp.platforms.legend() : '';
         StatsApp.groups.render(summaryData);
+        StatsApp.state.countriesByPlatform = compare
+            ? Object.fromEntries(Object.entries(globes).map(([name, answer]) => [name, (answer && answer.data) || []]))
+            : null;
         drawCountries(summaryData.top_countries || [], (globeData && globeData.data) || []);
 
         // Conversion events are listed by fetchAllEventTypes(), whatever the range
@@ -820,11 +860,16 @@ async function loadConversionTabData() {
     emptyEl.classList.add('hidden');
     ['ttc', 'dropoff', 'paths'].forEach(name => showSection(`#${name}-loading`, `#${name}-data`, false));
 
-    const section = (name, url, draw, empty) => StatsApp.utils.fetchJSON(url)
-        .then(async response => draw(response.ok ? await response.json() : empty))
+    // Each card draws its answer for all platforms and, in Compare, each platform's beside it
+    const compare = StatsApp.platforms.compare();
+    const section = (name, url, draw, empty, eachUrl = url) => Promise.all([
+        StatsApp.utils.fetchJSON(url).then(async response => (response.ok ? await response.json() : empty)),
+        compare ? StatsApp.platforms.each(eachUrl, empty) : null
+    ])
+        .then(([all, perPlatform]) => draw(all, perPlatform))
         .catch(error => {
             console.error(`Error loading ${name}:`, error);
-            draw(empty);
+            draw(empty, null);
         })
         .finally(() => showSection(`#${name}-loading`, `#${name}-data`, true));
 
@@ -832,9 +877,12 @@ async function loadConversionTabData() {
         section('ttc', `/api/v1/analytics/time-to-conversion/?app_key=${appKey}&conversion_events=${conversionEventsParam}${dateParams}`,
             updateTimeToConversion, {}),
         section('dropoff', `/api/v1/analytics/drop-off/?app_key=${appKey}&conversion_events=${conversionEventsParam}&limit=10&group_events=true${dateParams}`,
-            updateDropoffTable, { drop_off_points: [] }),
+            updateDropoffTable, { drop_off_points: [] },
+            `/api/v1/analytics/drop-off/?app_key=${appKey}&conversion_events=${conversionEventsParam}&limit=50&group_events=true${dateParams}`),
+        // each platform's 20 most taken (the most the view gives), so a top path's count on each is found
         section('paths', `/api/v1/analytics/conversion-paths/?app_key=${appKey}&conversion_events=${conversionEventsParam}&limit=5&group_events=true${dateParams}`,
-            updateConversionPaths, { paths: [] })
+            updateConversionPaths, { paths: [] },
+            `/api/v1/analytics/conversion-paths/?app_key=${appKey}&conversion_events=${conversionEventsParam}&limit=20&group_events=true${dateParams}`)
     ]);
 }
 
@@ -842,7 +890,7 @@ async function loadConversionTabData() {
  * Time to conversion: the median and how many sessions converted, then the share in each span
  * of time as a bar, a span with none an empty track with "0".
  */
-function updateTimeToConversion(data) {
+function updateTimeToConversion(data, perPlatform = null) {
     const buckets = data.time_distribution || {};
     const hasTimeData = Object.values(buckets).some(b => b && b.count > 0);
     const sessionsCount = (data.data_quality && data.data_quality.sessions_with_conversions) || 0;
@@ -858,6 +906,24 @@ function updateTimeToConversion(data) {
         if (minutes < 60) return `${Math.round(minutes)}m`;
         return `${(minutes / 60).toFixed(1)}h`;
     };
+
+    // Compare: a bar per platform in each span, and each platform's median and sessions
+    const platformBuckets = document.getElementById('timeDistributionPlatforms');
+    document.getElementById('timeDistributionAll').hidden = Boolean(perPlatform);
+    platformBuckets.hidden = !perPlatform;
+    document.querySelectorAll('#timeConversionStats .platform-figures').forEach(el => el.remove());
+    if (perPlatform) {
+        const names = Object.keys(perPlatform);
+        const spans = { under_5_min: 'Under 5 min', '5_to_15_min': '5 to 15 min', '15_to_60_min': '15 to 60 min', '1_to_2_hours': '1 to 2 hours' };
+        platformBuckets.innerHTML = Object.entries(spans).map(([key, label]) => StatsApp.platforms.barRows(label,
+            Object.fromEntries(names.map(name => {
+                const b = (((perPlatform[name] || {}).time_distribution) || {})[key] || { count: 0, percent: 0 };
+                return [name, { pct: b.percent || 0, value: b.count ? `${(b.percent || 0).toFixed(0)}% <span class="text-slate-400">${b.count.toLocaleString()}</span>` : '<span class="text-slate-400">0</span>' }];
+            })))).join('');
+        const each = (read) => Object.fromEntries(names.map(name => [name, read(perPlatform[name] || {})]));
+        document.getElementById('ttcMedian').insertAdjacentHTML('afterend', StatsApp.platforms.figures(each(d => formatTime((d.time_to_conversion || {}).median_minutes))));
+        document.getElementById('ttcSessions').insertAdjacentHTML('afterend', StatsApp.platforms.figures(each(d => ((d.data_quality || {}).sessions_with_conversions || 0).toLocaleString())));
+    }
 
     ['under_5_min', '5_to_15_min', '15_to_60_min', '1_to_2_hours'].forEach((key, i) => {
         const bucket = buckets[key] || { count: 0, percent: 0 };
@@ -881,7 +947,7 @@ function updateTimeToConversion(data) {
  * Drop-off points: the last events of sessions that ended without converting, as a bar list,
  * each with the sessions lost there and their share of every such session.
  */
-function updateDropoffTable(data) {
+function updateDropoffTable(data, perPlatform = null) {
     const list = document.getElementById('dropoffList');
     const points = (data.drop_off_points || []).slice(0, 10);
     if (points.length === 0) {
@@ -890,6 +956,19 @@ function updateDropoffTable(data) {
     }
     const sessionsOf = (p) => p.sessions_dropped || p.session_count || p.sessions || 0;
     const largest = Math.max(...points.map(sessionsOf), 1);
+    const nameOf = (p) => p.event || p.event_name || p.last_event || '';
+    if (perPlatform) {
+        // Compare: each last event's sessions lost on each platform, as a bar of that platform's share
+        const names = Object.keys(perPlatform);
+        const at = Object.fromEntries(names.map(name => [name, new Map((((perPlatform[name] || {}).drop_off_points) || []).map(p => [nameOf(p), p]))]));
+        list.innerHTML = points.map(point => StatsApp.platforms.barRows(EventGroups.name(nameOf(point)),
+            Object.fromEntries(names.map(name => {
+                const p = at[name].get(nameOf(point));
+                const rate = p ? (p.drop_off_rate || 0) * 100 : 0;
+                return [name, { pct: rate, value: p ? `${sessionsOf(p).toLocaleString()} <span class="text-slate-400">${rate.toFixed(1)}%</span>` : '<span class="text-slate-400">0</span>' }];
+            })))).join('');
+        return;
+    }
     list.innerHTML = points.map(point => {
         const sessions = sessionsOf(point);
         const share = ((point.drop_off_rate || 0) * 100).toFixed(1);
@@ -905,7 +984,7 @@ function updateDropoffTable(data) {
  * Top conversion paths: each path's steps in order, its last step the conversion, with how many
  * sessions took it.
  */
-function updateConversionPaths(data) {
+function updateConversionPaths(data, perPlatform = null) {
     const container = document.getElementById('pathList');
     const summary = document.getElementById('pathsSummary');
     const paths = (data.top_conversion_paths || data.paths || []).slice(0, 5);
@@ -929,6 +1008,13 @@ function updateConversionPaths(data) {
     container.innerHTML = paths.map(path => {
         const steps = path.path || path.events || [];
         const sessions = path.sessions || 0;
+        // Compare: how many of the path's conversions each platform made
+        const key = steps.join('\u0000');
+        const split = perPlatform ? Object.keys(perPlatform).map(name => {
+            const same = (((perPlatform[name] || {}).top_conversion_paths || (perPlatform[name] || {}).paths) || [])
+                .find(p => (p.path || p.events || []).join('\u0000') === key);
+            return `<span class="ml-3 inline-flex items-center gap-1.5">${StatsApp.platforms.dot(name)}<span class="sr-only">${escapeHtml(name)} </span>${same ? (same.sessions || 0).toLocaleString() : '-'}</span>`;
+        }).join('') : '';
         const stepsHtml = steps.map((step, i) => {
             const last = i === steps.length - 1;
             const name = EventGroups.group(step) ? EventGroups.name(step, { bare: true }) : escapeHtml(step);
@@ -938,7 +1024,7 @@ function updateConversionPaths(data) {
             return `<li class="flex min-w-0 items-center gap-1"><span class="inline-flex min-h-7 max-w-full items-center rounded-md px-2 text-sm ${look}"><span class="min-w-0 break-all">${name}</span></span>${last ? '' : chevron}</li>`;
         }).join('');
         return `<li class="py-4 first:pt-0 last:pb-0">
-            <p class="text-sm text-slate-400"><span class="font-semibold text-slate-50">${sessions.toLocaleString()}</span> ${sessions === 1 ? 'conversion' : 'conversions'}</p>
+            <p class="text-sm text-slate-400"><span class="font-semibold text-slate-50">${sessions.toLocaleString()}</span> ${sessions === 1 ? 'conversion' : 'conversions'}${split}</p>
             <ol class="mt-2 flex flex-wrap items-center gap-1" aria-label="Steps, the last one the conversion">${stepsHtml}</ol>
         </li>`;
     }).join('');
@@ -994,11 +1080,18 @@ async function loadBehaviorTabData() {
 
     const correlationUrl = `/api/v1/analytics/event-correlation/?app_key=${appKey}&conversion_events=${conversionEventsParam}&limit=30&group_events=true${dateParams}`;
     try {
-        const response = await StatsApp.utils.fetchJSON(correlationUrl);
+        const none = { positive_correlations: [], negative_correlations: [] };
+        const [response, perPlatform] = await Promise.all([
+            StatsApp.utils.fetchJSON(correlationUrl),
+            // Compare: each platform's rates for the same events (stats/platforms.js)
+            StatsApp.platforms.compare() ? StatsApp.platforms.each(correlationUrl, none) : null
+        ]);
         showAdBlockerWarning(false);
-        updateEventCorrelations(response.ok ? await response.json() : { positive_correlations: [], negative_correlations: [] });
+        correlationsByPlatform = perPlatform;
+        updateEventCorrelations(response.ok ? await response.json() : none);
     } catch (error) {
         if (isAdBlockerError(error)) showAdBlockerWarning(true);
+        correlationsByPlatform = null;
         updateEventCorrelations({ positive_correlations: [], negative_correlations: [] });
     } finally {
         showSection(loading, loaded, true);
@@ -1006,6 +1099,8 @@ async function loadBehaviorTabData() {
 }
 
 const CORRELATION_ROWS = 6;
+// Compare: {platform: event-correlation answer}, read by each row (correlationRow)
+let correlationsByPlatform = null;
 
 /**
  * One event that goes with converting more or less often: its name and how many times more or
@@ -1038,6 +1133,20 @@ function correlationRow(item, positive) {
     // 100%, in every row; until 2026-10-25 the fraction was drawn as the percentage, so every bar
     // stayed at its 1.5% minimum
     const bar = (value, tone) => { const pct = value * 100; return `<span class="bar-track" aria-hidden="true"><span class="bar-fill ${tone}" style="width:${pct > 0 ? Math.max(1.5, Math.min(100, pct)).toFixed(1) : 0}%"></span></span>`; };
+    // Compare: one row per platform, its rate with the event as the bar and without it beside
+    if (correlationsByPlatform) {
+        const bars = Object.fromEntries(Object.entries(correlationsByPlatform).map(([platform, answer]) => {
+            const own = ['positive_correlations', 'negative_correlations', 'neutral_correlations']
+                .flatMap(key => (answer && answer[key]) || [])
+                .find(x => (x.event || x.event_name) === name);
+            return [platform, own
+                ? { pct: (own.conversion_rate_with || 0) * 100, value: `<span class="font-semibold">${rate(own.conversion_rate_with || 0)}</span> <span class="text-slate-400">vs ${rate(own.conversion_rate_without || 0)} without</span>` }
+                : { pct: 0, value: '<span class="text-slate-400">Too few sessions</span>' }];
+        }));
+        return StatsApp.platforms.barRows(`<span class="font-medium text-slate-50">${EventGroups.name(name)}</span>`, bars, {
+            right: `<span class="flex-none rounded-full px-2 py-0.5 text-xs font-semibold ring-1 ring-inset ${positive ? 'bg-emerald-400/10 text-emerald-300 ring-emerald-300/25' : 'bg-rose-400/10 text-rose-300 ring-rose-300/25'}">${verdict}</span>`
+        }).replace('py-2.5', 'py-3.5');
+    }
     return `<li class="py-3.5 first:pt-0 last:pb-0">
         <div class="flex items-baseline justify-between gap-4">
             <span class="min-w-0 break-words text-sm font-medium text-slate-50">${EventGroups.name(name)}</span>
@@ -1243,7 +1352,13 @@ async function loadSegmentsTabData() {
 
     try {
         const segmentsUrl = `/api/v1/analytics/segments/?app_key=${appKey}&segment_by=${encodeURIComponent(currentSegmentType)}&granularity=${currentSegmentsGranularity}${conversionEventsParam}${dateParams}`;
-        const response = await StatsApp.utils.fetchJSON(segmentsUrl);
+        // Compare, cut by anything but the platform: each platform's rate in each segment too
+        const comparing = StatsApp.platforms.compare() && currentSegmentType !== 'platform';
+        const [response, perPlatform] = await Promise.all([
+            StatsApp.utils.fetchJSON(segmentsUrl),
+            comparing ? StatsApp.platforms.each(segmentsUrl, { segments: [] }) : null
+        ]);
+        segmentsByPlatform = perPlatform;
         if (!response.ok) {
             const errorData = await response.json().catch(() => ({}));
             if (errorData.error && errorData.error.includes('conversion_events')) {
@@ -1263,6 +1378,7 @@ async function loadSegmentsTabData() {
         updateSegmentsSummary(answer);
         updateSegmentsChart(answer);
         updateSegmentsTable(answer);
+        renderSegmentLines(answer);
         parts.forEach(name => showSection(`#${name}-loading`, `#${name}-data`, true));
         initSegmentsGranularityButtons();
         updateSegmentTypeDescription(currentSegmentType);
@@ -1481,10 +1597,66 @@ function updateSegmentsSummary(data) {
 }
 
 const SEGMENT_ROWS = 8;
+// Compare: {platform: segments answer}, read by the bars (updateSegmentsChart)
+let segmentsByPlatform = null;
+const SEGMENT_LINES = 6;  // the segments with most sessions get a line each
+const LINE_MIN_SESSIONS = 100;  // a period with fewer is left out of its line: a handful of conversions would draw a spike
+
+/** A segment's name as text, for a chart's legend and tooltip. */
+function segmentText(segment) {
+    const holder = document.createElement('span');
+    holder.innerHTML = segmentLabel(segment);
+    return holder.textContent.trim();
+}
+
+/**
+ * Each segment's conversion rate in each period, a line per segment in its colour (the six with
+ * most sessions), above the table that has every figure. A cut with no periods (hours, events
+ * per session) has none to draw.
+ */
+function renderSegmentLines(data) {
+    const box = document.getElementById('segmentsLines');
+    const segments = (data.segments || []).filter(s => (s.periods || []).length);
+    const periods = [...new Set(segments.flatMap(s => s.periods.map(p => p.period)))].sort();
+    if (!box) return;
+    if (periods.length < 2 || ['hour', 'depth'].includes(currentSegmentType)) {
+        box.hidden = true;
+        return;
+    }
+    const top = [...segments]
+        .sort((a, b) => (b.summary?.total_active_sessions || 0) - (a.summary?.total_active_sessions || 0))
+        .slice(0, SEGMENT_LINES);
+    const lines = top.map(s => {
+        const at = new Map(s.periods.map(p => [p.period, p]));
+        return {
+            label: segmentText(s),
+            color: segmentHue(s.segment),
+            values: periods.map(key => {
+                const p = at.get(key);
+                return p && (p.active_sessions || 0) >= LINE_MIN_SESSIONS ? (p.conversion_rate || 0) * 100 : null;
+            })
+        };
+    });
+    const drawn = lines.filter(line => line.values.some(v => v !== null));
+    if (!drawn.length) {
+        box.hidden = true;
+        return;
+    }
+    box.hidden = false;
+    document.getElementById('segmentsLinesLegend').innerHTML = drawn.map(line =>
+        `<span class="inline-flex items-center gap-1.5"><span class="h-2 w-2 flex-none rounded-full" style="background:${line.color}" aria-hidden="true"></span>${escapeHtml(line.label)}</span>`).join('');
+    lineChart('segmentsLinesChart', periods, [], {
+        lines: drawn,
+        format: (v) => `${v.toFixed(1)}%`,
+        tick: (v) => `${v}%`
+    });
+}
 // Each segment's own hue, chosen by its name so iOS keeps its colour from one range to the next;
 // none is emerald or rose, which say converting and losing here (stats.css)
 const SEGMENT_HUES = ['#818cf8', '#38bdf8', '#a78bfa', '#f472b6', '#2dd4bf', '#fb923c', '#60a5fa', '#e879f9'];
 function segmentHue(name) {
+    // Platforms keep the colour they have on every page (stats/platforms.js)
+    if (currentSegmentType === 'platform') return StatsApp.platforms.color(name);
     let h = 0;
     for (const c of String(name)) h = (h * 31 + c.charCodeAt(0)) >>> 0;
     return SEGMENT_HUES[h % SEGMENT_HUES.length];
@@ -1532,6 +1704,32 @@ function updateSegmentsChart(data) {
 
     const ordered = currentSegmentType === 'depth' || currentSegmentType.startsWith('property:');
     let rows;
+    if (segmentsByPlatform && currentSegmentType !== 'hour') {
+        // Compare: each segment's rate on each platform, the segments with most sessions first
+        const platforms = Object.keys(segmentsByPlatform);
+        const at = Object.fromEntries(platforms.map(name => [name, new Map((((segmentsByPlatform[name] || {}).segments) || []).map(x => [x.segment, x]))]));
+        const listed = [...segments].sort((a, b) => sessionsOf(b) - sessionsOf(a));
+        const top = Math.max(...platforms.flatMap(name => [...at[name].values()].map(rateOf)), 0.0001);
+        const open = container.dataset.all === '1';
+        container.innerHTML = `<ul>${(open ? listed : listed.slice(0, SEGMENT_ROWS)).map(s => StatsApp.platforms.barRows(segmentLabel(s),
+            Object.fromEntries(platforms.map(name => {
+                const x = at[name].get(s.segment);
+                return [name, x
+                    ? { pct: (rateOf(x) / top) * 100, value: `${rate(rateOf(x))} <span class="text-slate-400">${sessionsOf(x).toLocaleString()}</span>` }
+                    : { pct: 0, value: '<span class="text-slate-400">No sessions</span>' }];
+            })))).join('')}</ul>`;
+        if (listed.length > SEGMENT_ROWS) {
+            more.hidden = false;
+            more.textContent = open ? 'Show fewer' : `Show all ${listed.length}`;
+            more.setAttribute('aria-expanded', open ? 'true' : 'false');
+            more.onclick = () => {
+                container.dataset.all = open ? '' : '1';
+                updateSegmentsChart(data);
+                document.getElementById('segmentsMore').focus();
+            };
+        }
+        return;
+    }
     if (currentSegmentType === 'depth') {
         const order = { '1': 1, '2': 2, '3': 3, '4': 4, '5': 5, '6-10': 6, '11-20': 7, '21+': 8 };
         rows = [...segments].sort((a, b) => (order[a.segment] || 99) - (order[b.segment] || 99));

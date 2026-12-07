@@ -36,7 +36,7 @@ from rest_framework.views import APIView
 
 from analytics import event_groups
 from analytics.authentication import APP_OWNER
-from analytics.base_events import base_events, session_count, sessions_per, slices_in
+from analytics.base_events import base_events, session_count, sessions_per
 from analytics.date_utils import (
     _get_timezone_safe,
     default_range,
@@ -46,9 +46,9 @@ from analytics.date_utils import (
 )
 
 # Import from analytics app (shared models, auth, permissions)
-from analytics.intake import platform_name
 from analytics.models import Event
 from analytics.permissions import HasValidAppKey
+from analytics.platforms import platform_scope
 
 logger = logging.getLogger(__name__)
 
@@ -238,6 +238,7 @@ This provides usage metrics without requiring user consent for tracking.
     def get(self, request):
         # Get the authenticated app
         app = request.user
+        scope = platform_scope(request)
 
         # Parse query parameters
         from_date_str = request.query_params.get("from")
@@ -263,7 +264,13 @@ This provides usage metrics without requiring user consent for tracking.
         from django.core.cache import cache
 
         cache_key = get_cache_key_with_timezone(
-            "dau", app.id, from_date_str, to_date_str, tz_name, granularity=granularity
+            "dau",
+            app.id,
+            from_date_str,
+            to_date_str,
+            tz_name,
+            granularity=granularity,
+            platform=scope.key(),
         )
         cached_result = cache.get(cache_key)
 
@@ -271,7 +278,7 @@ This provides usage metrics without requiring user consent for tracking.
             return Response(cached_result)
 
         # Start with events for this app
-        events = Event.objects.filter(app=app)
+        events = scope.app_events(app)
 
         # Parse and apply date filters (timezone-aware)
         from_date = None
@@ -315,7 +322,7 @@ This provides usage metrics without requiring user consent for tracking.
                 "total_events": row["events"],
             }
             for row in sessions_per(
-                slices_in(app, from_date, to_date)
+                scope.slices(app, from_date, to_date)
                 .filter(session_id__isnull=False)
                 .exclude(session_id="")
                 .annotate(period=trunc_func("quarter", tzinfo=zone)),
@@ -327,7 +334,7 @@ This provides usage metrics without requiring user consent for tracking.
         # Calculate average session length per period
         # Uses raw SQL for efficiency - calculates time between first and last event per session
         session_lengths = self._calculate_session_lengths(
-            app.id, from_date, to_date, granularity, zone
+            app.id, from_date, to_date, granularity, zone, scope.names
         )
 
         # Format period labels based on granularity
@@ -379,7 +386,7 @@ This provides usage metrics without requiring user consent for tracking.
                     events.filter(timestamp__gte=period_start, timestamp__lt=period_end)
                     .values("event_name")
                     .annotate(count=Count("id"))
-                    .order_by("-count")[:10]
+                    .order_by("-count", "event_name")[:10]  # a tie in a steady order
                 )
                 top_events = list(top_events_qs)
 
@@ -465,7 +472,9 @@ This provides usage metrics without requiring user consent for tracking.
             return period_start + relativedelta(years=1)
         return period_start + timedelta(days=1)
 
-    def _calculate_session_lengths(self, app_id, from_date, to_date, granularity, zone):
+    def _calculate_session_lengths(
+        self, app_id, from_date, to_date, granularity, zone, platforms=()
+    ):
         """
         Calculate average session length per period using raw SQL, from the session slices
         (analytics.SessionSlice): a session's first and last moments in the range, a row or two
@@ -500,6 +509,9 @@ This provides usage metrics without requiring user consent for tracking.
         # Build date filter; the zone's placeholder comes first in the query, so its value too
         date_filter = ""
         params = [zone.key, str(app_id)]
+        if platforms:  # the platforms asked for (analytics/platforms.py)
+            date_filter += " AND platform = ANY(%s)"
+            params.append(list(platforms))
         if from_date:
             date_filter += " AND quarter >= %s"
             params.append(from_date)
@@ -719,6 +731,7 @@ A session is a unique app usage period (max 2 hours), identified by session_id.
     def get(self, request):
         # Get the authenticated app
         app = request.user
+        scope = platform_scope(request)
 
         # Parse query parameters
         conversion_events_str = request.query_params.get("conversion_events")
@@ -784,6 +797,7 @@ A session is a unique app usage period (max 2 hours), identified by session_id.
 
         cache_params = (
             f"{conversion_events_str}:{from_date_str}:{to_date_str}:{tz_name}:{granularity}"
+            f":{scope.key()}"
         )
         cache_hash = hashlib.md5(cache_params.encode()).hexdigest()[:16]
         cache_key = f"conversion_summary:{app.id}:{cache_hash}"
@@ -793,7 +807,7 @@ A session is a unique app usage period (max 2 hours), identified by session_id.
             return Response(cached_result, status=status.HTTP_200_OK)
 
         # Start with events for this app
-        events = Event.objects.filter(app=app)
+        events = scope.app_events(app)
 
         # Parse and apply date filters (timezone-aware)
         from_date = None
@@ -827,7 +841,7 @@ A session is a unique app usage period (max 2 hours), identified by session_id.
 
         # Calculate active sessions per period (same logic as DAUView)
         active_sessions_data = sessions_per(
-            slices_in(app, from_date, to_date)
+            scope.slices(app, from_date, to_date)
             .filter(session_id__isnull=False)
             .exclude(session_id="")
             .annotate(period=trunc_func("quarter", tzinfo=zone)),
@@ -1075,6 +1089,7 @@ interaction with the app. This is a session-based analysis.
         """
         # Get the authenticated app
         app = request.user
+        scope = platform_scope(request)
 
         # Validate required parameters
         conversion_events_param = request.query_params.get("conversion_events")
@@ -1126,7 +1141,9 @@ interaction with the app. This is a session-based analysis.
         from django.conf import settings
         from django.core.cache import cache
 
-        cache_params = f"{','.join(sorted(conversion_events))}:{start_date}:{end_date}:{tz_name}"
+        cache_params = (
+            f"{','.join(sorted(conversion_events))}:{start_date}:{end_date}:{tz_name}:{scope.key()}"
+        )
         cache_hash = hashlib.md5(cache_params.encode()).hexdigest()[:16]
         cache_key = f"time_to_conversion:{app.id}:{cache_hash}"
 
@@ -1146,7 +1163,7 @@ interaction with the app. This is a session-based analysis.
             )
 
         # Build base queryset
-        events_qs = Event.objects.filter(app=app)
+        events_qs = scope.app_events(app)
 
         if start_datetime:
             events_qs = events_qs.filter(timestamp__gte=start_datetime)
@@ -1155,7 +1172,7 @@ interaction with the app. This is a session-based analysis.
 
         # Get total sessions count for coverage calculation, from the range's session slices
         # (analytics/base_events.py)
-        all_sessions_count = session_count(slices_in(app, start_datetime, end_datetime))
+        all_sessions_count = session_count(scope.slices(app, start_datetime, end_datetime))
 
         # Get conversion analysis data (session-based)
         analysis_result = self._calculate_time_to_conversion(
@@ -1565,6 +1582,7 @@ This endpoint analyzes events within the **same session_id**. This means:
         """
         # Get the authenticated app
         app = request.user
+        scope = platform_scope(request)
 
         # Validate required parameters
         steps_param = request.query_params.get("steps")
@@ -1634,15 +1652,11 @@ This endpoint analyzes events within the **same session_id**. This means:
         countries = sorted(
             {c.strip() for c in (request.query_params.get("country") or "").split(",") if c.strip()}
         )
-        asked = [
-            p.strip() for p in (request.query_params.get("platform") or "").split(",") if p.strip()
-        ]
-        platforms = sorted(set(asked) | {platform_name(p) for p in asked})
 
         grouping = event_groups.from_request(request, app)
         cache_params = (
             f"{','.join(steps)}:{start_date}:{end_date}:{tz_name}:{grouping.key()}:"
-            f"{','.join(countries)}:{','.join(platforms)}"
+            f"{','.join(countries)}:{scope.key()}"
         )
         cache_hash = hashlib.md5(cache_params.encode()).hexdigest()[:16]
         cache_key = f"step_timing:{app.id}:{cache_hash}"
@@ -1651,11 +1665,9 @@ This endpoint analyzes events within the **same session_id**. This means:
             return Response(cached_result, status=status.HTTP_200_OK)
 
         # Build base queryset
-        events_qs = Event.objects.filter(app=app)
+        events_qs = scope.app_events(app)
         if countries:
             events_qs = events_qs.filter(country__in=countries)
-        if platforms:
-            events_qs = events_qs.filter(platform__in=platforms)
 
         if start_datetime:
             events_qs = events_qs.filter(timestamp__gte=start_datetime)
@@ -1672,7 +1684,7 @@ This endpoint analyzes events within the **same session_id**. This means:
                 "start_date": start_date,
                 "end_date": end_date,
                 "country": countries,
-                "platform": platforms,
+                "platform": list(scope.names),
             },
             **analysis_result,
         }
@@ -1957,6 +1969,7 @@ Automatically discover the most common behavior sequences that lead to conversio
         """
         # Get the authenticated app
         app = request.user
+        scope = platform_scope(request)
 
         # Validate required parameters
         conversion_events_param = request.query_params.get("conversion_events")
@@ -2001,7 +2014,7 @@ Automatically discover the most common behavior sequences that lead to conversio
         try:
             limit = int(request.query_params.get("limit", 5))
             limit = min(max(1, limit), 20)  # Clamp between 1 and 20
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             return Response(
                 {
                     "error": "Invalid limit parameter",
@@ -2014,7 +2027,7 @@ Automatically discover the most common behavior sequences that lead to conversio
             # Default to 1 - show all paths, even unique ones
             min_sessions = int(request.query_params.get("min_sessions", 1))
             min_sessions = max(1, min_sessions)  # At least 1
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             return Response(
                 {
                     "error": "Invalid min_sessions parameter",
@@ -2026,7 +2039,7 @@ Automatically discover the most common behavior sequences that lead to conversio
         try:
             max_path_length = int(request.query_params.get("max_path_length", 10))
             max_path_length = min(max(2, max_path_length), 50)  # Clamp between 2 and 50
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             return Response(
                 {
                     "error": "Invalid max_path_length parameter",
@@ -2049,7 +2062,7 @@ Automatically discover the most common behavior sequences that lead to conversio
             )
 
         # Build base queryset
-        events_qs = Event.objects.filter(app=app)
+        events_qs = scope.app_events(app)
 
         if start_datetime:
             events_qs = events_qs.filter(timestamp__gte=start_datetime)
@@ -2065,7 +2078,7 @@ Automatically discover the most common behavior sequences that lead to conversio
         grouping = event_groups.from_request(request, app)
         cache_params = (
             f"{','.join(sorted(conversion_events))}:{start_date}:{end_date}:"
-            f"{limit}:{min_sessions}:{max_path_length}:{tz_name}:{grouping.key()}"
+            f"{limit}:{min_sessions}:{max_path_length}:{tz_name}:{grouping.key()}:{scope.key()}"
         )
         cache_hash = hashlib.md5(cache_params.encode()).hexdigest()[:16]
         cache_key = f"conversion_paths:{app.id}:{cache_hash}"
@@ -2083,7 +2096,7 @@ Automatically discover the most common behavior sequences that lead to conversio
             min_sessions=min_sessions,
             max_path_length=max_path_length,
             grouping=grouping,
-            slices=slices_in(app, start_datetime, end_datetime),
+            slices=scope.slices(app, start_datetime, end_datetime),
         )
 
         # Add small sample warning if sessions are low
@@ -2483,6 +2496,7 @@ Identify where non-converting sessions end.
         """
         # Get the authenticated app
         app = request.user
+        scope = platform_scope(request)
 
         # Validate required parameters
         conversion_events_param = request.query_params.get("conversion_events")
@@ -2527,7 +2541,7 @@ Identify where non-converting sessions end.
         try:
             min_sessions = int(request.query_params.get("min_sessions", 5))
             min_sessions = max(1, min_sessions)  # At least 1
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             return Response(
                 {
                     "error": "Invalid min_sessions parameter",
@@ -2539,7 +2553,7 @@ Identify where non-converting sessions end.
         try:
             limit = int(request.query_params.get("limit", 10))
             limit = min(max(1, limit), 50)  # Clamp between 1 and 50
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             return Response(
                 {
                     "error": "Invalid limit parameter",
@@ -2562,7 +2576,7 @@ Identify where non-converting sessions end.
             )
 
         # Build base queryset
-        events_qs = Event.objects.filter(app=app)
+        events_qs = scope.app_events(app)
 
         if start_datetime:
             events_qs = events_qs.filter(timestamp__gte=start_datetime)
@@ -2578,7 +2592,7 @@ Identify where non-converting sessions end.
         grouping = event_groups.from_request(request, app)
         cache_params = (
             f"{','.join(sorted(conversion_events))}:{start_date}:{end_date}:"
-            f"{min_sessions}:{limit}:{tz_name}:{grouping.key()}"
+            f"{min_sessions}:{limit}:{tz_name}:{grouping.key()}:{scope.key()}"
         )
         cache_hash = hashlib.md5(cache_params.encode()).hexdigest()[:16]
         cache_key = f"drop_off:{app.id}:{cache_hash}"
@@ -2590,7 +2604,7 @@ Identify where non-converting sessions end.
         # Calculate drop-off diagnostics (session-based)
         analysis_result = self._analyze_drop_offs(
             app,
-            slices_in(app, start_datetime, end_datetime),
+            scope.slices(app, start_datetime, end_datetime),
             conversion_events,
             min_sessions=min_sessions,
             limit=limit,
@@ -3062,6 +3076,7 @@ Identify which events correlate with conversion (positive or negative lift).
         """
         # Get the authenticated app
         app = request.user
+        scope = platform_scope(request)
 
         # Validate required parameters
         conversion_events_param = request.query_params.get("conversion_events")
@@ -3106,7 +3121,7 @@ Identify which events correlate with conversion (positive or negative lift).
         try:
             min_sessions = int(request.query_params.get("min_sessions", self.DEFAULT_MIN_SESSIONS))
             min_sessions = max(1, min_sessions)  # At least 1
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             return Response(
                 {
                     "error": "Invalid min_sessions parameter",
@@ -3118,7 +3133,7 @@ Identify which events correlate with conversion (positive or negative lift).
         try:
             limit = int(request.query_params.get("limit", 10))
             limit = min(max(1, limit), 50)  # Clamp between 1 and 50
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             return Response(
                 {
                     "error": "Invalid limit parameter",
@@ -3149,7 +3164,7 @@ Identify which events correlate with conversion (positive or negative lift).
         grouping = event_groups.from_request(request, app)
         cache_params = (
             f"{','.join(sorted(conversion_events))}:{start_date}:{end_date}:"
-            f"{min_sessions}:{limit}:{tz_name}:{grouping.key()}"
+            f"{min_sessions}:{limit}:{tz_name}:{grouping.key()}:{scope.key()}"
         )
         cache_hash = hashlib.md5(cache_params.encode()).hexdigest()[:16]
         cache_key = f"event_correlation:{app.id}:{cache_hash}"
@@ -3159,7 +3174,7 @@ Identify which events correlate with conversion (positive or negative lift).
             return Response(cached_result, status=status.HTTP_200_OK)
 
         # Build base queryset
-        events_qs = Event.objects.filter(app=app)
+        events_qs = scope.app_events(app)
 
         if start_datetime:
             events_qs = events_qs.filter(timestamp__gte=start_datetime)
@@ -3169,7 +3184,7 @@ Identify which events correlate with conversion (positive or negative lift).
         # Calculate event correlations (session-based)
         analysis_result = self._analyze_event_correlations(
             app,
-            slices_in(app, start_datetime, end_datetime),
+            scope.slices(app, start_datetime, end_datetime),
             conversion_events,
             min_sessions=min_sessions,
             limit=limit,
@@ -3703,6 +3718,7 @@ are exposed. Country data comes from request headers only - no IP geolocation.
     def get(self, request):
         # Get the authenticated app
         app = request.user
+        scope = platform_scope(request)
 
         # Parse query parameters
         conversion_events_str = request.query_params.get("conversion_events")
@@ -3786,7 +3802,7 @@ are exposed. Country data comes from request headers only - no IP geolocation.
         tz_name = request.query_params.get("tz", "UTC")
 
         # Start with events for this app
-        events = Event.objects.filter(app=app)
+        events = scope.app_events(app)
 
         # Parse and apply date filters with timezone awareness
         try:
@@ -3811,7 +3827,7 @@ are exposed. Country data comes from request headers only - no IP geolocation.
         cache_to = to_datetime.strftime("%Y-%m-%d") if to_datetime else None
         cache_params = (
             f"{','.join(sorted(conversion_events))}:{segment_by}:{granularity}:"
-            f"{cache_from}:{cache_to}:{tz_name}"
+            f"{cache_from}:{cache_to}:{tz_name}:{scope.key()}"
         )
         cache_hash = hashlib.md5(cache_params.encode()).hexdigest()[:16]
         cache_key = f"segment_comparison:{app.id}:{cache_hash}"
@@ -3841,18 +3857,24 @@ are exposed. Country data comes from request headers only - no IP geolocation.
         elif segment_by == "depth":
             # Session depth segmentation (events per session)
             segments_data = self._calculate_depth_segments(
-                app.id, from_datetime, to_datetime, conversion_events, granularity, zone
+                app.id,
+                from_datetime,
+                to_datetime,
+                conversion_events,
+                granularity,
+                zone,
+                scope.names,
             )
         elif segment_by == "hour":
             # Hourly session patterns (hour of day 0-23)
             segments_data = self._calculate_hourly_segments(
-                app.id, from_datetime, to_datetime, conversion_events
+                app.id, from_datetime, to_datetime, conversion_events, scope.names
             )
         else:
             # Field-based segmentation (platform, country)
             segment_field = "platform" if segment_by == "platform" else "country"
             segments_data = self._calculate_field_segments(
-                slices_in(app, from_datetime, to_datetime),
+                scope.slices(app, from_datetime, to_datetime),
                 conversion_events,
                 trunc_func,
                 segment_field,
@@ -4030,7 +4052,7 @@ are exposed. Country data comes from request headers only - no IP geolocation.
         return self._segments_from(rows, "value")
 
     def _calculate_depth_segments(
-        self, app_id, from_date, to_date, conversion_events, granularity, zone
+        self, app_id, from_date, to_date, conversion_events, granularity, zone, platforms=()
     ):
         """
         Calculate segment data based on session depth (events per session).
@@ -4064,6 +4086,9 @@ are exposed. Country data comes from request headers only - no IP geolocation.
         # Build date filter SQL
         date_filter = ""
         params = [zone.key, list(conversion_events), str(app_id)]  # in the order the query asks
+        if platforms:  # the platforms asked for (analytics/platforms.py)
+            date_filter += " AND platform = ANY(%s)"
+            params.append(list(platforms))
         if from_date:
             date_filter += " AND quarter >= %s"
             params.append(from_date)
@@ -4186,7 +4211,9 @@ are exposed. Country data comes from request headers only - no IP geolocation.
 
         return segments
 
-    def _calculate_hourly_segments(self, app_id, from_date, to_date, conversion_events):
+    def _calculate_hourly_segments(
+        self, app_id, from_date, to_date, conversion_events, platforms=()
+    ):
         """
         Calculate segment data based on hour of day (0-23 UTC).
 
@@ -4212,6 +4239,9 @@ are exposed. Country data comes from request headers only - no IP geolocation.
         # Build date filter SQL
         date_filter = ""
         params = [list(conversion_events), str(app_id)]
+        if platforms:  # the platforms asked for (analytics/platforms.py)
+            date_filter += " AND platform = ANY(%s)"
+            params.append(list(platforms))
         if from_date:
             date_filter += " AND quarter >= %s"
             params.append(from_date)
@@ -4505,6 +4535,7 @@ class GlobeStatsView(APIView):
             cache_key = (
                 f"globe_stats_{app_key}_{conversion_hash}_{from_date_str}_{to_date_str}"
                 f"_{_get_timezone_safe(tz_name).key}"
+                f"_{platform_scope(request).key()}"
                 f"_{fresh}"
             )
 
@@ -4523,6 +4554,7 @@ class GlobeStatsView(APIView):
 
             # Get app from request (set by AppOwnerSessionAuthentication as request.user)
             app = request.user
+            scope = platform_scope(request)
 
             # Set query timeout from settings
             query_timeout = (
@@ -4532,7 +4564,7 @@ class GlobeStatsView(APIView):
                 cursor.execute(f"SET statement_timeout = {query_timeout}")
 
             # The range's session slices with a country (analytics.SessionSlice)
-            queryset = slices_in(app, from_datetime, to_datetime).filter(country__isnull=False)
+            queryset = scope.slices(app, from_datetime, to_datetime).filter(country__isnull=False)
 
             # Execute optimized query: GROUP BY country only (no period grouping)
             query_start = time.time()
