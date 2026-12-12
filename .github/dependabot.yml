@@ -12,6 +12,11 @@ updates:
     groups:
       python-packages:
         patterns: ["*"]
+    # python-dateutil stays on major 2 while a package it is pinned with requires it (the lock
+    # requirements.txt is exported from holds it there); pull request #4 offered 4.0.0
+    ignore:
+      - dependency-name: python-dateutil
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: docker
     directory: /
     schedule:
